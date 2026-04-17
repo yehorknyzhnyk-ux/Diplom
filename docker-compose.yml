@@ -1,0 +1,128 @@
+version: '3.8'
+
+services:
+
+  # ============================================================
+  # ТЕЛЕФОНІЯ — FreePBX + Asterisk
+  # Веб-адмінка:  http://localhost:80
+  # ARI REST API: http://localhost:8088/ari
+  # ============================================================
+  freepbx:
+    image: tiredofit/freepbx:latest
+    container_name: freepbx-server
+    ports:
+      - "8081:80"
+      - "8088:8088"
+      - "5061:5060/udp"
+    environment:
+      - CONTAINER_NAME=freepbx-server
+    restart: always
+
+  # ============================================================
+  # БАЗА ДАНИХ ZABBIX
+  # ============================================================
+  zabbix-db:
+    image: mysql:8.0
+    container_name: zabbix-db
+    command: --default-authentication-plugin=mysql_native_password
+    environment:
+      - MYSQL_DATABASE=zabbix
+      - MYSQL_USER=zabbix
+      - MYSQL_PASSWORD=zabbix_pwd
+      - MYSQL_ROOT_PASSWORD=root_pwd
+    volumes:
+      - zabbix_db_data:/var/lib/mysql
+    restart: always
+
+  # ============================================================
+  # СЕРВЕР ZABBIX
+  # ============================================================
+  zabbix-server:
+    image: zabbix/zabbix-server-mysql:alpine-6.4-latest
+    container_name: zabbix-server
+    depends_on:
+      - zabbix-db
+    ports:
+      - "10051:10051"
+    volumes:
+      - ./zabbix_scripts:/usr/lib/zabbix/alertscripts
+      - ./sounds:/var/lib/asterisk/sounds/custom   # Спільна тека зі звуками
+    environment:
+      - DB_SERVER_HOST=zabbix-db
+      - MYSQL_DATABASE=zabbix
+      - MYSQL_USER=zabbix
+      - MYSQL_PASSWORD=zabbix_pwd
+    restart: always
+
+  # ============================================================
+  # ВЕБ-ІНТЕРФЕЙС ZABBIX
+  # Відкрити: http://localhost:8080
+  # Логін: Admin / Пароль: zabbix
+  # ============================================================
+  zabbix-web:
+    image: zabbix/zabbix-web-nginx-mysql:alpine-6.4-latest
+    container_name: zabbix-web
+    depends_on:
+      - zabbix-server
+      - zabbix-db
+    ports:
+      - "8080:8080"
+    environment:
+      - ZBX_SERVER_HOST=zabbix-server
+      - DB_SERVER_HOST=zabbix-db
+      - MYSQL_DATABASE=zabbix
+      - MYSQL_USER=zabbix
+      - MYSQL_PASSWORD=zabbix_pwd
+    restart: always
+
+  # ============================================================
+  # ZABBIX AGENT — збирає метрики CPU, RAM, диск з хост-машини
+  # ============================================================
+  zabbix-agent:
+    image: zabbix/zabbix-agent2:alpine-6.4-latest
+    container_name: zabbix-agent
+    depends_on:
+      - zabbix-server
+    environment:
+      - ZBX_HOSTNAME=Target-App
+      - ZBX_SERVER_HOST=zabbix-server
+    volumes:
+      - /proc:/proc:ro
+      - /sys:/sys:ro
+      - /dev:/dev:ro
+    restart: always
+
+  # ============================================================
+  # GRAFANA — красиві графіки поверх даних Zabbix
+  # Відкрити: http://localhost:3000
+  # Логін: admin / Пароль: admin
+  # ============================================================
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    depends_on:
+      - zabbix-db
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_INSTALL_PLUGINS=alexanderzobnin-zabbix-app   # Офіційний плагін Zabbix для Grafana
+    restart: always
+
+  # ============================================================
+  # СЕРВІС-МІШЕНЬ (імітує робочий сервіс)
+  # Zabbix стежить за http://localhost:8181
+  # Зупинити: docker stop target-app
+  # ============================================================
+  target-app:
+    image: nginx:alpine
+    container_name: target-app
+    ports:
+      - "8181:80"
+    restart: always
+
+volumes:
+  zabbix_db_data:
+  grafana_data:
