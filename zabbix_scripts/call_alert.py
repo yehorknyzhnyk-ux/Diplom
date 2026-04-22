@@ -1,264 +1,169 @@
 #!/usr/bin/env python3
-"""
-Скрипт голосового оповіщення: Zabbix → ElevenLabs TTS → FreePBX ARI
-=====================================================================
-Повний ланцюжок:
-  1. Zabbix виявляє проблему і викликає цей скрипт
-  2. Скрипт надсилає текст до ElevenLabs API → отримує .wav файл
-  3. .wav зберігається в спільну теку /sounds (доступна Asterisk)
-  4. Скрипт робить POST до FreePBX ARI → Asterisk дзвонить на номер
-  5. При піднятті трубки Asterisk відтворює згенерований .wav
-
-Виклик з Zabbix:
-    python3 call_alert.py <номер> <текст_повідомлення>
-    python3 call_alert.py 101 "Сервіс nginx не відповідає"
-
-Логи: /tmp/call_alert.log
-"""
-
-import requests
 import sys
-import logging
-import os
+import json
+import urllib.request
+import urllib.error
+import subprocess
 import time
-from requests.auth import HTTPBasicAuth
+import os
+import base64
+import logging
 
-# ============================================================
-# КОНФІГУРАЦІЯ
-# ============================================================
-
-# --- ElevenLabs TTS ---
-ELEVENLABS_API_KEY = "sk_8f23884c9cc50d5f8b6fb86c55fba1883c6cd8dc1c17e30c"   # Замінити на свій ключ з elevenlabs.io
-ELEVENLABS_VOICE_ID = "pNInz6obpgDQGcFmaJgB"    # "Adam" — нейтральний голос, добре читає кирилицю
-# Інші голоси які добре читають українську:
-#   "EXAVITQu4vr4xnSDxMaL" — Bella (жіночий)
-#   "VR6AewLTigWG4xSOukaG" — Arnold (чоловічий, впевнений)
-ELEVENLABS_MODEL = "eleven_multilingual_v2"       # Обов'язково multilingual для української мови
-
-# --- FreePBX ARI ---
-ARI_URL = "http://freepbx-server:8088/ari/channels"
-ARI_USER = "admin"
-ARI_PASS = "password123"
-
-# --- Файлова система ---
-# Спільна тека між zabbix-server і freepbx контейнерами
-SOUNDS_DIR = "/var/lib/asterisk/sounds/custom"
-
-# ============================================================
-# ЛОГУВАННЯ
-# ============================================================
-
+# --- ЛОГУВАННЯ ---
 logging.basicConfig(
     filename="/tmp/call_alert.log",
     level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
+    format="%(asctime)s %(levelname)s %(message)s"
 )
 
+# --- КОНФІГУРАЦІЯ ---
+ELEVENLABS_API_KEY  = "sk_8f23884c9cc50d5f8b6fb86c55fba1883c6cd8dc1c17e30c"
+ELEVENLABS_VOICE_ID = "pNInz6obpgDQGcFmaJgB"
+ELEVENLABS_MODEL    = "eleven_multilingual_v2"
 
-# ============================================================
-# КРОК 1: ГЕНЕРАЦІЯ ГОЛОСУ (ElevenLabs API)
-# ============================================================
+ARI_HOST = "freepbx-server"
+ARI_PORT = 8088
+ARI_USER = "admin"
+ARI_PASS = "password123"
 
-def generate_tts(text: str, filename: str) -> str | None:
+# Шлях до звуків — змонтований в обох контейнерах
+SOUNDS_DIR = "/var/lib/asterisk/sounds/en/custom"
+
+
+def generate_tts(text: str) -> str:
     """
-    Надсилає текст до ElevenLabs API і зберігає аудіо як .wav файл.
-
-    ElevenLabs підтримує українську через модель eleven_multilingual_v2.
-    API повертає аудіо у форматі mp3, конвертуємо в wav для Asterisk.
-
-    Повертає шлях до файлу або None при помилці.
+    1. Завантажує MP3 з ElevenLabs
+    2. Конвертує через ffmpeg у WAV 8000Hz (формат який підтримує Asterisk)
+    Повертає ім'я файлу БЕЗ розширення або 'FALLBACK'.
     """
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
-
-    headers = {
-        "xi-api-key": ELEVENLABS_API_KEY,
-        "Content-Type": "application/json",
-    }
-
-    payload = {
+    payload = json.dumps({
         "text": text,
         "model_id": ELEVENLABS_MODEL,
-        "voice_settings": {
-            "stability": 0.5,         # 0.0–1.0: нижче = більш виразно, вище = стабільніше
-            "similarity_boost": 0.75, # Схожість до оригінального голосу
-            "style": 0.0,
-            "use_speaker_boost": True
-        },
-        # MP3 44100 Hz — зберігаємо напряму без конвертації
-        "output_format": "mp3_44100_128"
-    }
+        "voice_settings": {"stability": 0.5, "similarity_boost": 0.8}
+        # output_format не вказуємо — отримуємо MP3 за замовчуванням
+    }).encode("utf-8")
 
-    logging.info(f"Requesting TTS from ElevenLabs: '{text[:60]}...'")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "xi-api-key": ELEVENLABS_API_KEY,
+            "Content-Type": "application/json"
+        }
+    )
 
     try:
-        response = requests.post(url, headers=headers, json=payload, timeout=30)
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            mp3_data = resp.read()
 
-        if response.status_code == 200:
-            os.makedirs(SOUNDS_DIR, exist_ok=True)
-            mp3_path = os.path.join(SOUNDS_DIR, filename.replace(".wav", ".mp3"))
-            with open(mp3_path, "wb") as f:
-                f.write(response.content)
-            logging.info(f"TTS audio saved: {mp3_path}")
-            return mp3_path
+        os.makedirs(SOUNDS_DIR, exist_ok=True)
+        filename = f"alert_{int(time.time())}"
+        mp3_path = os.path.join(SOUNDS_DIR, f"{filename}.mp3")
+        wav_path = os.path.join(SOUNDS_DIR, f"{filename}.wav")
 
-        elif response.status_code == 401:
-            logging.error("ElevenLabs: невірний API ключ")
-            return None
+        # Зберігаємо MP3
+        with open(mp3_path, "wb") as f:
+            f.write(mp3_data)
+        logging.info(f"MP3 збережено: {mp3_path}")
 
-        elif response.status_code == 429:
-            logging.error("ElevenLabs: перевищено ліміт запитів (безкоштовний план)")
-            return None
+        # Конвертуємо MP3 → WAV 8000Hz через ffmpeg
+        result = subprocess.run([
+            "ffmpeg", "-i", mp3_path,
+            "-ar", "8000",
+            "-ac", "1",
+            "-acodec", "pcm_s16le",
+            "-af", "volume=2.0,highpass=f=200,lowpass=f=3000",
+            wav_path, "-y"
+        ], capture_output=True, text=True)
 
+        if result.returncode == 0:
+            logging.info(f"WAV збережено: {wav_path}")
+            # Видаляємо MP3 щоб не захаращувати
+            os.remove(mp3_path)
+            return filename
         else:
-            logging.error(f"ElevenLabs error {response.status_code}: {response.text}")
-            return None
+            logging.error(f"ffmpeg помилка: {result.stderr}")
 
-    except requests.exceptions.Timeout:
-        logging.error("ElevenLabs API timeout (30s)")
-        return None
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        logging.error(f"ElevenLabs HTTP {e.code}: {body}")
     except Exception as e:
-        logging.error(f"TTS generation failed: {e}")
-        return None
+        logging.error(f"TTS exception: {e}")
+
+    return "FALLBACK"
 
 
-def _write_wav(filepath: str, pcm_data: bytes, sample_rate: int = 16000) -> None:
+def trigger_call(extension: str, sound_file: str) -> None:
     """
-    Записує PCM дані у валідний WAV файл.
-    Asterisk вимагає WAV: 8000 або 16000 Hz, 16-bit, моно.
+    Ініціює дзвінок через Asterisk ARI.
+    ALERT_SOUND передається як змінна каналу — dialplan її зчитує.
     """
-    import struct
+    url = f"http://{ARI_HOST}:{ARI_PORT}/ari/channels"
+    creds = base64.b64encode(f"{ARI_USER}:{ARI_PASS}".encode()).decode()
 
-    num_channels = 1
-    bits_per_sample = 16
-    byte_rate = sample_rate * num_channels * bits_per_sample // 8
-    block_align = num_channels * bits_per_sample // 8
-    data_size = len(pcm_data)
-    chunk_size = 36 + data_size
-
-    with open(filepath, "wb") as f:
-        # RIFF заголовок
-        f.write(b"RIFF")
-        f.write(struct.pack("<I", chunk_size))
-        f.write(b"WAVE")
-        # fmt chunk
-        f.write(b"fmt ")
-        f.write(struct.pack("<I", 16))           # Розмір chunk
-        f.write(struct.pack("<H", 1))            # PCM формат
-        f.write(struct.pack("<H", num_channels))
-        f.write(struct.pack("<I", sample_rate))
-        f.write(struct.pack("<I", byte_rate))
-        f.write(struct.pack("<H", block_align))
-        f.write(struct.pack("<H", bits_per_sample))
-        # data chunk
-        f.write(b"data")
-        f.write(struct.pack("<I", data_size))
-        f.write(pcm_data)
-
-
-# ============================================================
-# КРОК 2: ІНІЦІЮВАННЯ ДЗВІНКА (FreePBX ARI)
-# ============================================================
-
-def trigger_voice_call(extension: str, sound_filename: str) -> None:
-    """
-    Створює вихідний дзвінок через Asterisk REST Interface.
-    Asterisk при відповіді відтворить наш .wav файл.
-
-    sound_filename — назва файлу БЕЗ розширення (Asterisk додає сам).
-    Наприклад: "alert_1234" → відтворить /sounds/custom/alert_1234.wav
-    """
-    payload = {
-        "endpoint": f"PJSIP/{extension}",
+    payload = json.dumps({
+        "endpoint":  f"PJSIP/{extension}",
         "extension": "s",
-        "context": "zabbix-alert-context",
-        "priority": 1,
-        "callerId": "Zabbix Monitor",
+        "context":   "zabbix-alert-context",
+        "priority":  1,
         "variables": {
-            "ALERT_SOUND": sound_filename   # Передається в dialplan
-        },
-    }
+            "ALERT_SOUND": sound_file
+        }
+    }).encode("utf-8")
 
-    logging.info(f"Initiating ARI call → extension={extension}, sound={sound_filename}")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "Content-Type":  "application/json",
+            "Authorization": f"Basic {creds}"
+        },
+        method="POST"
+    )
 
     try:
-        response = requests.post(
-            ARI_URL,
-            json=payload,
-            auth=HTTPBasicAuth(ARI_USER, ARI_PASS),
-            headers={"Content-Type": "application/json"},
-            timeout=10,
-        )
-
-        if response.status_code == 200:
-            channel_id = response.json().get("id", "unknown")
-            logging.info(f"Call created. Channel ID: {channel_id}")
-            print(f"[OK] Дзвінок ініційовано на {extension}. Channel: {channel_id}")
-
-        elif response.status_code == 401:
-            logging.error("ARI: невірний логін/пароль")
-            print("[ERROR] Помилка авторизації ARI — перевір ARI_USER та ARI_PASS")
-
-        elif response.status_code == 404:
-            logging.error(f"ARI: номер PJSIP/{extension} не знайдено у FreePBX")
-            print(f"[ERROR] Номер {extension} не зареєстровано у FreePBX")
-
-        else:
-            logging.error(f"ARI error {response.status_code}: {response.text}")
-            print(f"[ERROR] ARI повернув {response.status_code}: {response.text}")
-
-    except requests.exceptions.ConnectionError:
-        logging.error(f"Не вдалося підключитися до FreePBX ARI: {ARI_URL}")
-        print(f"[ERROR] FreePBX недоступний за адресою {ARI_URL}")
-
-    except requests.exceptions.Timeout:
-        logging.error("Таймаут підключення до FreePBX (10s)")
-        print("[ERROR] Таймаут підключення до FreePBX")
-
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = resp.read().decode(errors="replace")
+            logging.info(f"ARI {resp.status}: {body}")
+            print(f"ARI {resp.status}: OK")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        logging.error(f"ARI HTTP {e.code}: {body}")
+        print(f"ARI ERROR {e.code}: {body}")
     except Exception as e:
-        logging.error(f"Несподівана помилка: {e}")
-        print(f"[ERROR] {e}")
+        logging.error(f"ARI exception: {e}")
+        print(f"ARI EXCEPTION: {e}")
 
 
-# ============================================================
-# ГОЛОВНА ФУНКЦІЯ
-# ============================================================
-
-def main(extension: str, alert_message: str) -> None:
-    """
-    Повний ланцюжок: текст → TTS → дзвінок.
-    """
-    # Унікальне ім'я файлу щоб паралельні тривоги не перезаписували одна одну
-    timestamp = int(time.time())
-    sound_filename = f"alert_{timestamp}"
-
-    logging.info(f"=== Нова тривога === extension={extension}")
-    logging.info(f"Повідомлення: {alert_message}")
-
-    # Крок 1: Генерація голосу
-    wav_path = generate_tts(alert_message, f"{sound_filename}.wav")
-
-    if wav_path is None:
-        # Якщо TTS не спрацював — дзвонимо з резервним текстом через Flite
-        logging.warning("TTS failed, falling back to Flite dialplan")
-        sound_filename = "FALLBACK"   # Спеціальний прапор для dialplan
-
-    # Крок 2: Ініціювання дзвінка
-    trigger_voice_call(extension, sound_filename)
-
-
-# ============================================================
-# ТОЧКА ВХОДУ
-# ============================================================
-
-if __name__ == "__main__":
+def main():
     if len(sys.argv) < 3:
-        print("Використання: call_alert.py <extension> <message>")
-        print("Приклад:      call_alert.py 101 'Сервіс nginx не відповідає'")
-        logging.error("Недостатньо аргументів")
+        logging.error("Використання: call_alert.py <extension> '<json>'")
         sys.exit(1)
 
-    target_extension = sys.argv[1]
-    alert_message = sys.argv[2]
+    target      = sys.argv[1]
+    message_raw = sys.argv[2]
 
-    main(target_extension, alert_message)
+    try:
+        data = json.loads(message_raw)
+    except json.JSONDecodeError:
+        data = {"service": message_raw, "severity": "Невідомо", "description": ""}
+
+    service     = data.get("service",     "Система")
+    severity    = data.get("severity",    "Критично")
+    description = data.get("description", "")
+
+    text = (
+        f"Увага! Сервіс {service} не відповідає. "
+        f"Рівень серйозності: {severity}. "
+        f"{description} "
+        "Будь ласка, перевірте систему."
+    ).strip()
+
+    logging.info(f"Генерую TTS для: {target} | {service} | {severity}")
+    sound = generate_tts(text)
+    trigger_call(target, sound)
+
+
+if __name__ == "__main__":
+    main()

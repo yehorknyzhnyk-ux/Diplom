@@ -1,156 +1,172 @@
 #!/usr/bin/env python3
 """
-Тест ElevenLabs TTS — запускай локально щоб перевірити ключ і голос
-до того як підключати до Zabbix.
-
-Використання:
+test_tts.py — локальний тест ElevenLabs TTS + ARI дзвінок.
+Запуск:
     python3 test_tts.py
-    python3 test_tts.py "Свій текст для перевірки"
-
-Що робить:
-    1. Надсилає текст до ElevenLabs API
-    2. Зберігає .wav файл у поточну теку
-    3. Виводить інформацію про результат
+    python3 test_tts.py --signal target-app
+    python3 test_tts.py '{"service":"nginx","severity":"Critical","description":"down"}'
 """
-
 import requests
 import sys
 import os
-import struct
+import time
+import logging
+import wave
+import json
+from requests.auth import HTTPBasicAuth
 
-# ============================================================
-# КОНФІГУРАЦІЯ — вставте свій ключ
-# ============================================================
-ELEVENLABS_API_KEY = "sk_8f23884c9cc50d5f8b6fb86c55fba1883c6cd8dc1c17e30c"
-ELEVENLABS_VOICE_ID = "pNInz6obpgDQGcFmaJgB"   # Adam — добре читає кирилицю
-ELEVENLABS_MODEL = "eleven_multilingual_v2"      # Обов'язково для української
+# --- КОНФІГУРАЦІЯ ---
+ELEVENLABS_API_KEY  = "sk_8f23884c9cc50d5f8b6fb86c55fba1883c6cd8dc1c17e30c"
+ELEVENLABS_VOICE_ID = "VR6AewLTigWG4xSOukaG"   # Arnold
+ELEVENLABS_MODEL    = "eleven_multilingual_v2"
+
+ARI_URL  = "http://freepbx-server:8088/ari/channels"
+ARI_USER = "admin"
+ARI_PASS = "password123"
+
+SOUNDS_DIR = "/var/lib/asterisk/sounds/en/custom"
+
+SIGNAL_URL = "http://signal-gateway:8080/v2/send"
+SIGNAL_TO  = "+380XXXXXXXXX"
+
+logging.basicConfig(
+    filename="/tmp/call_alert.log",
+    level=logging.INFO,
+    format="%(asctime)s %(message)s"
+)
 
 
-def test_elevenlabs(text: str, output_file: str = "test_alert.wav") -> bool:
-    """Генерує тестовий WAV файл і зберігає локально."""
+def generate_tts(data_dict: dict) -> str:
+    """
+    Генерує озвучення на основі словника JSON.
+    Повертає ім'я файлу БЕЗ розширення або 'FALLBACK'.
+    """
+    service = data_dict.get("service", "Система")
+    full_text = (
+        f"Увага! Інцидент: {service}. "
+        f"Рівень: {data_dict.get('severity', 'не визначено')}. "
+        f"Опис: {data_dict.get('description', 'без подробиць')}. "
+        "Для підтвердження натисніть один. "
+        "Для перезавантаження — два. "
+        "Для логів у Сігнал — натисніть чотири."
+    )
 
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
-
     headers = {
-        "xi-api-key": ELEVENLABS_API_KEY,
-        "Content-Type": "application/json",
+        "xi-api-key":   ELEVENLABS_API_KEY,
+        "Content-Type": "application/json"
     }
-
     payload = {
-        "text": text,
+        "text":     full_text,
         "model_id": ELEVENLABS_MODEL,
-        "voice_settings": {
-            "stability": 0.5,
-            "similarity_boost": 0.75,
-            "use_speaker_boost": True
-        },
-        # MP3 44100 Hz — зберігаємо напряму, без конвертації
-        "output_format": "mp3_44100_128"
+        "voice_settings": {"stability": 0.5, "similarity_boost": 0.8},
+        "output_format": "pcm_16000"   # сирий PCM → обгортаємо у WAV
     }
-
-    print(f"Надсилаємо запит до ElevenLabs...")
-    print(f"Текст: '{text}'")
-    print(f"Голос ID: {ELEVENLABS_VOICE_ID}")
-    print(f"Модель: {ELEVENLABS_MODEL}")
-    print()
 
     try:
+        logging.info(f"Запит TTS для сервісу: {service}")
         response = requests.post(url, headers=headers, json=payload, timeout=30)
 
         if response.status_code == 200:
-            # Зберігаємо MP3 напряму — без жодної конвертації
-            mp3_file = output_file.replace(".wav", ".mp3")
-            with open(mp3_file, "wb") as f:
-                f.write(response.content)
-            size_kb = os.path.getsize(mp3_file) / 1024
-            print(f"[OK] Аудіо збережено: {mp3_file} ({size_kb:.1f} KB)")
-            print(f"[OK] Відтворіть файл щоб перевірити якість голосу")
-            print()
-            print("Якщо голос звучить добре — скопіюйте API ключ в call_alert.py")
-            return True
+            filename = f"alert_{int(time.time())}"
+            path = os.path.join(SOUNDS_DIR, f"{filename}.wav")
+            os.makedirs(SOUNDS_DIR, exist_ok=True)
 
-        elif response.status_code == 401:
-            print("[ERROR] Невірний API ключ!")
-            print("Отримайте ключ на: https://elevenlabs.io → Profile → API Key")
-            return False
+            # Конвертуємо сирий PCM у WAV
+            with wave.open(path, "wb") as wav_file:
+                wav_file.setnchannels(1)    # моно
+                wav_file.setsampwidth(2)    # 16-bit
+                wav_file.setframerate(16000)
+                wav_file.writeframes(response.content)
 
-        elif response.status_code == 422:
-            error = response.json()
-            print(f"[ERROR] Помилка запиту: {error.get('detail', response.text)}")
-            return False
-
-        elif response.status_code == 429:
-            print("[ERROR] Перевищено ліміт!")
-            print("Безкоштовний план ElevenLabs: 10,000 символів на місяць")
-            print("Перевірте залишок на: https://elevenlabs.io → Profile → Usage")
-            return False
+            logging.info(f"Збережено WAV: {path}")
+            print(f"OK: WAV збережено → {path}")
+            return filename   # без .wav
 
         else:
-            print(f"[ERROR] Помилка {response.status_code}: {response.text}")
-            return False
+            logging.error(f"ElevenLabs помилка {response.status_code}: {response.text}")
+            print(f"ERROR ElevenLabs {response.status_code}: {response.text}")
 
-    except requests.exceptions.ConnectionError:
-        print("[ERROR] Немає підключення до інтернету або ElevenLabs недоступний")
-        return False
-    except requests.exceptions.Timeout:
-        print("[ERROR] Таймаут (30с) — спробуйте пізніше")
-        return False
-
-
-def check_remaining_quota() -> None:
-    """Перевіряє залишок безкоштовних символів."""
-    url = "https://api.elevenlabs.io/v1/user/subscription"
-    headers = {"xi-api-key": ELEVENLABS_API_KEY}
-
-    try:
-        r = requests.get(url, headers=headers, timeout=10)
-        if r.status_code == 200:
-            data = r.json()
-            used = data.get("character_count", 0)
-            limit = data.get("character_limit", 10000)
-            remaining = limit - used
-            print(f"Ліміт символів: {used}/{limit} використано, залишилось: {remaining}")
-        else:
-            print(f"Не вдалося перевірити ліміт: {r.status_code}")
     except Exception as e:
-        print(f"Помилка перевірки ліміту: {e}")
+        logging.error(f"TTS Exception: {e}")
+        print(f"TTS EXCEPTION: {e}")
+
+    return "FALLBACK"
 
 
-def _write_wav(filepath: str, pcm_data: bytes, sample_rate: int = 16000) -> None:
-    num_channels = 1
-    bits_per_sample = 16
-    byte_rate = sample_rate * num_channels * bits_per_sample // 8
-    block_align = num_channels * bits_per_sample // 8
-    data_size = len(pcm_data)
-    chunk_size = 36 + data_size
+def send_to_signal(service: str) -> None:
+    """Збір логів та відправка у Signal"""
+    try:
+        logs = os.popen(f"docker logs {service} --tail 20 2>&1").read()
+        report = f"📋 ЗВІТ ПО СЕРВІСУ: {service}\n\nОСТАННІ ЛОГИ:\n{logs}"
+        requests.post(
+            SIGNAL_URL,
+            json={"message": report, "number": SIGNAL_TO, "recipients": [SIGNAL_TO]},
+            timeout=10
+        )
+        logging.info(f"Logs sent to Signal for {service}")
+        print(f"OK: Логи надіслано у Signal для {service}")
+    except Exception as e:
+        logging.error(f"Signal Error: {e}")
+        print(f"SIGNAL ERROR: {e}")
 
-    with open(filepath, "wb") as f:
-        f.write(b"RIFF")
-        f.write(struct.pack("<I", chunk_size))
-        f.write(b"WAVE")
-        f.write(b"fmt ")
-        f.write(struct.pack("<I", 16))
-        f.write(struct.pack("<H", 1))
-        f.write(struct.pack("<H", num_channels))
-        f.write(struct.pack("<I", sample_rate))
-        f.write(struct.pack("<I", byte_rate))
-        f.write(struct.pack("<H", block_align))
-        f.write(struct.pack("<H", bits_per_sample))
-        f.write(b"data")
-        f.write(struct.pack("<I", data_size))
-        f.write(pcm_data)
+
+def trigger_call(extension: str, sound_file: str, service_name: str) -> None:
+    """Виклик через ARI"""
+    payload = {
+        "endpoint":  f"PJSIP/{extension}",
+        "extension": "s",
+        "context":   "zabbix-alert-context",
+        "priority":  1,
+        "variables": {
+            "ALERT_SOUND":   sound_file,
+            "SERVICE_NAME":  service_name
+        }
+    }
+    try:
+        res = requests.post(
+            ARI_URL,
+            json=payload,
+            auth=HTTPBasicAuth(ARI_USER, ARI_PASS),
+            timeout=10
+        )
+        logging.info(f"ARI response: {res.status_code} {res.text}")
+        print(f"ARI {res.status_code}: {res.text}")
+    except Exception as e:
+        logging.error(f"ARI Error: {e}")
+        print(f"ARI ERROR: {e}")
 
 
 if __name__ == "__main__":
-    test_text = sys.argv[1] if len(sys.argv) > 1 else \
-        "Увага! Система моніторингу Zabbix виявила критичну проблему. Сервіс недоступний. Будь ласка, перевірте стан системи."
 
-    print("=" * 55)
-    print("   Тест ElevenLabs TTS — Українська мова")
-    print("=" * 55)
-    print()
+    # --- Режим: --signal <service> ---
+    if len(sys.argv) > 2 and sys.argv[1] == "--signal":
+        send_to_signal(sys.argv[2])
+        sys.exit(0)
 
-    check_remaining_quota()
-    print()
+    # --- Режим: JSON аргумент ---
+    if len(sys.argv) > 1 and sys.argv[1].startswith("{"):
+        try:
+            data = json.loads(sys.argv[1])
+            sound = generate_tts(data)
+            trigger_call("101", sound, data.get("service", "Система"))
+        except json.JSONDecodeError as e:
+            logging.error(f"JSON Parse Error: {e}")
+            print(f"JSON ERROR: {e}")
+        sys.exit(0)
 
-    test_elevenlabs(test_text)
+    # --- Режим за замовчуванням: тест без аргументів ---
+    print("Запуск тестового TTS (без Zabbix)...")
+    test_data = {
+        "service":     "Target-App",
+        "severity":    "Critical",
+        "description": "Сервіс не відповідає на HTTP запити"
+    }
+    sound = generate_tts(test_data)
+
+    if sound != "FALLBACK":
+        print(f"Тест успішний. Файл: {SOUNDS_DIR}/{sound}.wav")
+        print("Тепер можна зробити тестовий дзвінок:")
+        print(f"  trigger_call('101', '{sound}', 'Target-App')")
+    else:
+        print("TTS не вдався — перевір API ключ та з'єднання.")

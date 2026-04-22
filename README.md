@@ -9,8 +9,10 @@
 diploma_project/
 ├── docker-compose.yml              # Вся інфраструктура одною командою
 ├── extensions_custom.conf          # Dialplan для Asterisk
+├── monitor.sh                      # Bash-скрипт моніторингу (для cron)
+├── run_alert.ps1                   # PowerShell скрипт для ручного тесту
 ├── README.md                       # Ця інструкція
-├── sounds/                         # Тека для WAV файлів (створюється автоматично)
+├── sounds/                         # WAV файли від ElevenLabs (монтується в обидва контейнери)
 └── zabbix_scripts/
     ├── call_alert.py               # Головний скрипт: TTS + дзвінок
     └── test_tts.py                 # Тест ElevenLabs без Zabbix
@@ -20,13 +22,13 @@ diploma_project/
 
 ## Сервіси та порти
 
-| Сервіс        | Адреса                    | Логін / Пароль  |
-|---------------|---------------------------|-----------------|
-| FreePBX Web   | http://localhost:80        | admin / admin   |
-| Zabbix Web    | http://localhost:8080      | Admin / zabbix  |
-| Grafana       | http://localhost:3000      | admin / admin   |
-| FreePBX ARI   | http://localhost:8088/ari  | admin / password123 |
-| Target App    | http://localhost:8181      | —               |
+| Сервіс        | Адреса                      | Логін / Пароль      |
+|---------------|-----------------------------|---------------------|
+| FreePBX Web   | http://localhost:8081        | admin / admin       |
+| Zabbix Web    | http://localhost:8080        | Admin / zabbix      |
+| Grafana       | http://localhost:3000        | admin / admin       |
+| FreePBX ARI   | http://localhost:8088/ari    | admin / password123 |
+| Target App    | http://localhost:8181        | —                   |
 
 ---
 
@@ -42,7 +44,7 @@ diploma_project/
 ```bash
 pip install requests
 python3 zabbix_scripts/test_tts.py
-# Відкрити test_alert.wav і послухати — це буде звучати при дзвінку
+# Відкрити згенерований WAV і послухати — це буде звучати при дзвінку
 ```
 
 ---
@@ -59,7 +61,7 @@ docker-compose ps
 
 ---
 
-## Крок 3: Налаштувати FreePBX (http://localhost:80)
+## Крок 3: Налаштувати FreePBX (http://localhost:8081)
 
 ### 3.1 Створити внутрішній номер 101
 - `Applications → Extensions → Add Extension → PJSIP`
@@ -131,7 +133,10 @@ docker exec zabbix-server chmod +x /usr/lib/zabbix/alertscripts/call_alert.py
 `Alerts → Actions → Trigger actions → Create action`:
 - Condition: `Trigger severity >= High`
 - Operation: `Send message → Admin → Voice Call`
-- Default message: `Увага! Сервіс {HOST.NAME} не відповідає. Перевірте систему.`
+- Default message:
+```json
+{"service":"{HOST.NAME}","severity":"{TRIGGER.SEVERITY}","description":"{TRIGGER.NAME}"}
+```
 
 ---
 
@@ -146,6 +151,17 @@ docker exec zabbix-server chmod +x /usr/lib/zabbix/alertscripts/call_alert.py
 
 ---
 
+## Крок 6: Автоматичний моніторинг через cron (опційно)
+
+```bash
+# Додати до crontab для перевірки кожну хвилину
+crontab -e
+# Додати рядок:
+* * * * * /path/to/diploma_project/monitor.sh >> /tmp/monitor.log 2>&1
+```
+
+---
+
 ## Сценарій демонстрації на захисті
 
 ```bash
@@ -153,7 +169,7 @@ docker exec zabbix-server chmod +x /usr/lib/zabbix/alertscripts/call_alert.py
 docker-compose ps
 
 # 2. Відкрити SIP-клієнт (MicroSIP або Zoiper)
-#    Налаштувати: сервер localhost, номер 101, пароль з FreePBX
+#    Налаштувати: сервер localhost:5060, номер 101, пароль з FreePBX
 
 # 3. "Зронити" сервіс
 docker stop target-app
@@ -180,7 +196,7 @@ docker exec zabbix-server cat /tmp/call_alert.log
 
 # Ручний тест дзвінка без Zabbix
 docker exec zabbix-server python3 /usr/lib/zabbix/alertscripts/call_alert.py \
-  101 "Тестове повідомлення українською мовою"
+  101 '{"service":"Target-App","severity":"Critical","description":"Тест"}'
 
 # Активні дзвінки в Asterisk
 docker exec freepbx-server asterisk -rx "core show channels"
@@ -199,21 +215,20 @@ docker-compose logs -f zabbix-server
 ```
 Zabbix виявляє проблему
         ↓
-call_alert.py отримує текст ("Сервіс nginx не відповідає")
+call_alert.py отримує JSON ("service", "severity", "description")
         ↓
 POST https://api.elevenlabs.io/v1/text-to-speech/
   model: eleven_multilingual_v2  ← підтримує українську
-  text: "Сервіс nginx не відповідає"
+  output_format: pcm_16000       ← сирий PCM аудіо
         ↓
-ElevenLabs повертає PCM аудіо (16000 Hz, 16-bit, mono)
+Скрипт обгортає PCM у WAV (wave модуль)
+Зберігає: sounds/alert_1234567890.wav
         ↓
-Скрипт зберігає /sounds/alert_1234567890.wav
-        ↓
-POST http://freepbx:8088/ari/channels  ← дзвінок на номер 101
+POST http://freepbx-server:8088/ari/channels  ← дзвінок на номер 101
   variables: {ALERT_SOUND: "alert_1234567890"}
         ↓
 Asterisk дзвонить на 101, при відповіді виконує dialplan:
-  Playback(custom/alert_1234567890)  ← відтворює наш WAV
+  Playback(custom/alert_1234567890)  ← відтворює WAV
         ↓
 Абонент чує природній голос українською
 ```

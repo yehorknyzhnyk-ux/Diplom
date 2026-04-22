@@ -1,4 +1,5 @@
-﻿freepbx_data/
+freepbx_data/
 .idea/
 __pycache__/
-sounds/
+sounds/*
+!sounds/.gitkeep
